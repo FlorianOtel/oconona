@@ -2,8 +2,8 @@
 title: "oconona TODO & open questions"
 created_at: 2026-05-30--00-30
 created_by: Claude Code (Claude Sonnet 4.6, 1M context)
-updated_by: Claude Code (Claude Opus 5.5)
-updated_at: 2026-10-14--15-58
+updated_by: Claude Code (Haiku 5.5 via /brain Actor)
+updated_at: 2026-12-01--12-16
 context: >
   Single-file ledger of open questions, deferred investigations, and follow-up
   items for the oconona project. Created during the v7.3 hotfix cycle to
@@ -18,6 +18,22 @@ context: >
 Append new entries at the top with a clear timestamp and topic header.
 Mark resolved items with their resolution date and outcome rather than
 deleting them — the rationale chain matters.
+
+---
+
+## 2026-12-01 — v8.9.0 delivered: open items
+
+Source: live verification and E2E on OC 2.4.3 (Mac), session `20261130T162907Z-28183`, and the review of the v8.9.0 code.
+
+- **Open — subagent rows not rendered under the octmux badge.** Start and end events arrive; the `actor [<model>]` row never draws. Owner: octmux. Tracked in octmux `docs/TODO.md` (2026-12-01--12-00). Not an oconona change.
+- **Open — `preflight-sohoai.sh` is never invoked.** `commands/brain.md` Prerequisites #4 says it runs in Setup. The script is in the repo but not deployed (`deploy.sh` does not ship it) and no command calls it. Pre-existing. Decide: remove the reference, or wire the script in as advisory.
+- **Open — live verification gaps.** Not yet seen live: subagent rows under the badge (above); descendant permission prompts; `orchestra_exit_worktree` called by a model; `.orphan-events` written from a real `session.deleted` or `execution.interrupted`. Subscription iterable shape also unconfirmed live.
+- **Open — orchestra-cleanup 2-arg re-run.** A re-run re-summarises the live OC session named by `.oc-session-id`, so telemetry counts later dispatches as well. Consider a snapshot-bound summary if this matters for reports.
+- **Open — Bedrock EU pricing.** `scripts/model-rates.yaml` assumes Bedrock EU list prices equal the direct Anthropic list. Verify against an EU invoice.
+- **Open — default-profile audit on other hosts.** `check-tiers.py --profile default` hard-fails on a host whose `opencode.json` has no SoHoAI or direct-Anthropic provider entries (this Mac). Pre-existing. Run it on the Linux host before relying on it there.
+- **Open — check-orphans `shell-snapshots` leg.** Dropped (no observable OC marker for Apple binaries). Re-add only with a verified process-tree check from the `opencode-cli serve` pid. See `scripts/check-orphans.sh` header.
+- **Open — worktree branches that track generated files.** A worktree branch that tracks `__pycache__/*.pyc` makes the merge abort (`CONFLICT_ABORTED`). Consider a pre-merge check in the worktree, or a `.gitignore` in the worktree create step.
+- **Closed — merge pre-check on dirty main.** The `/brain` and `/duo-act` merge offer runs `git status --porcelain` on the main checkout first (excluding `.opencode/worktrees`). The merge script refuses (`REFUSED_DIRTY`) as a second check. Found in E2E run B (2026-11-30, `E2E.md`) and fixed in the commands as part of v8.9.0.
 
 ---
 

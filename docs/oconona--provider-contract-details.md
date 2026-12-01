@@ -2,8 +2,8 @@
 title: "v7.5 — oconona harness contract: per-session sidecars, badge format, attribution mechanics"
 created_at: 2026-06-03--14-30
 created_by: Claude Code (Claude Opus 4.7 1M context)
-updated_by: Actor (Claude Haiku 4.5 — via /brain Stage 8 dispatch)
-updated_at: 2026-06-05--12-51
+updated_by: Claude Code (Haiku 5.5 via /brain Actor)
+updated_at: 2026-12-01--12-08
 context: >
   Authoritative reference for the v7.5 oconona contract exposed to OpenCode
   harnesses (octmux and future TUIs). Documents logical-part markers, all
@@ -75,6 +75,13 @@ All sidecar files live in `${SESSION_DIR}/` alongside `PLAN.md`, `TASKS.json`, `
 | `.last-logfile` | orchestr-hook.sh start event | orchestra-hook.sh end event | stable since v6.1 | Sidecar from start→end link. Contains the logfile path for the session. Auto-cleaned after 120 min at hook startup if not claimed by matching end event. |
 | `.transcript-uuid` | none (v7.2+ removed writes; field preserved v7.1 for back-compat) | none (legacy consumers removed v7.3) | deprecated | Forensic only; present on pre-v7.2 sessions. Absence is normal v7.2+. |
 | `state.env` | — (deprecated as of v8.1.6) | none | **deprecated** | Was used by `/brain` to source badge title (`ORCHESTRA_TITLE=`) and pipeline mode (`ORCHESTRA_MODE=`). Removed in v8.1.6: both `/brain` and `/duo` now embed the full badge text in their respective inflight marker file content. No consumer reads `state.env` for badge purposes. File may still exist on disk from pre-v8.1.6 sessions; safe to ignore or delete. |
+| `.command` (v8.9.0) | `orchestra-cleanup.sh`, before it removes the inflight marker | `orchestra-cleanup.sh` 2-arg form (command detection once the marker is gone) | stable since v8.9.0 | `brain` or `duo`, one line. Lets a 2-arg cleanup re-run identify the command after the marker is gone. |
+| `.orphan-events` (v8.9.0) | plugin `oconona.js` event subscription (best effort) | operator, `check-orphans.sh` | best effort | One line per event: `session.deleted`, `session.execution.failed` or `session.execution.interrupted` for a session that owns an inflight marker. Append-only. Nothing is cleaned up from it automatically. |
+| `.worktree-path` (v8.9.0) | plugin tool `orchestra_enter_worktree`, after `session.move` succeeds | `orchestra-worktree-merge.sh` (REQUIRED) | stable since v8.9.0 | Absolute path of the linked worktree the session runs in. Without it the merge refuses. |
+| `.worktree-branch` (v8.9.0) | `orchestra_enter_worktree` | `orchestra-worktree-merge.sh` (optional, cross-check) | stable since v8.9.0 | Branch checked out in that worktree. Must equal the worktree's current branch. |
+| `.main-checkout` (v8.9.0) | `orchestra_enter_worktree` | `orchestra-worktree-merge.sh` (optional, cross-check) | stable since v8.9.0 | Main checkout root. Must equal the root derived from the worktree's git common dir. |
+| `worktree-final.diff` (v8.9.0) | `orchestra-cleanup.sh`, when `.worktree-path` exists | operator, reports | stable since v8.9.0 | `git diff HEAD` of the worktree, then the untracked file list. Failures go to `.cleanup-error`. |
+| `.cleanup-error` (v8.9.0) | `orchestra-cleanup.sh` (only on a failed archive step) | operator | best effort | Diagnostic only. Cleanup still completes. |
 
 ---
 
@@ -521,6 +528,18 @@ Step-by-step recipe for a brand-new OC harness implementing orchestra-aware badg
 11. **Implement polling.** Use `fs.watch()` on `~/.config/opencode/orchestra/sessions/` + 5-second `setInterval` fallback. Re-run the sidecar read + filter logic on each event.
 
 12. **Implement stale-marker guard.** Ignore inflight markers with `mtime > 24h` (crash orphans).
+
+---
+
+## v8.9.0 — session-dir additions and what did not change
+
+v8.9.0 adds the sidecars in the table above. They are internal to oconona and the worktree tooling. The harness contract is unchanged:
+
+- `metadata.orchestra` on the harness session keeps `version: 1`, the same fields and the same badge semantics. The plugin's metadata writes are unchanged: only that key, only on the harness session.
+- `.oc-session-id` remains the authoritative match key. The worktree tools do not write a new match key.
+- `telemetry.json` is produced as before. The new `worktree-final.diff` sits next to it when a worktree was used.
+
+A harness that reads only `.oc-session-id`, `.outcome` and `telemetry.json` needs no change. A harness that wants to show a worktree can read `.worktree-path`; the merge script is the consumer that requires it.
 
 ---
 

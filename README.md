@@ -1,3 +1,17 @@
+---
+title: "oconona (OpenCode Orchestra non-Anthropic) — README"
+created_at: 2026-05-20--18-34
+created_by: unknown (pre-frontmatter; frontmatter added by Claude Code (Haiku 5.5 via /brain Actor))
+updated_by: Claude Code (Haiku 5.5 via /brain Actor)
+updated_at: 2026-12-01--12-12
+context: >
+  Project README for oconona, the OpenCode orchestra (Brain / Planner / Actor / Reviewer
+  tiers). Frontmatter added on 2026-12-01 by the v8.9.0 docs step, which also added the
+  anthropic tier profile, the --tiers deploy flag and the new /brain and /duo behaviour.
+  The created_at value is the first git commit of this file, a placeholder for the
+  file's creation time. Design detail is in docs/design.md.
+---
+
 # oconona (OpenCode Orchestra non-Anthropic)
 
 A three-tier agent orchestration layer for [OpenCode](https://opencode.ai) that routes tasks across model tiers by complexity, adds a structured PLAN → IMPLEMENT → REVIEW pipeline, and provides live visibility into each tier's work via tmux windows. Designed to be as idiomatic as possible and work identically in both terminal (tmux) and VSCode OpenCode extension environments.
@@ -14,6 +28,27 @@ A three-tier agent orchestration layer for [OpenCode](https://opencode.ai) that 
 | **Researcher-deep** | `anthropic/claude-sonnet-5-5` | — | Escalation tier for multi-file reasoning, subtle event interleaving, or runtime probes |
 
 > Tier-to-model assignment is declared in `config/orchestra-tiers.yaml` (the SSOT). Run `scripts/check-tiers.py` to verify alignment.
+
+### Tier profiles (v8.9.0)
+
+`config/orchestra-tiers.yaml` has two profiles. The `default` profile is the table above. The `anthropic` profile runs every tier on Amazon Bedrock EU Anthropic 5.5:
+
+| Tier | `default` | `anthropic` (`amazon-bedrock-eu/eu.anthropic.claude-*-5-5`) |
+|---|---|---|
+| Brain | Opus 5.5, advisory | Opus 5.5, **hard gate** (`/brain` stops unless Opus or Sonnet 5+) |
+| Planner, Reviewer, Researcher-deep | as above | Sonnet 5.5 |
+| Actor, Researcher | as above | Haiku 5.5 (`[tier — heavy]` ignored) |
+| `/duo` | advisory (Sonnet 5 recommended) | advisory (Sonnet 5 recommended) |
+
+- **Select:** `./deploy.sh --tiers anthropic` writes the profile into the deployed `~/.config/opencode/orchestra/oconona-config.yaml`. `./deploy.sh --tiers default`, or a plain `./deploy.sh`, reverts it.
+- **Mechanism:** under a profile, the commands pass the profile's model on every subagent dispatch. `agents/*.md` are not edited per profile. A subagent call without a model override fails under `anthropic`, by design.
+- **Rollback and removal:** see `docs/design.md` (Anthropic tier profile, Rollback).
+
+### Orchestra behaviour (v8.9.0)
+
+- **Unfinished sessions.** `/brain` and `/duo` run `scripts/session-setup.sh` first. If another unfinished session of this project is still live, the command asks whether to use a git worktree or abort. A stale one is offered for finalisation.
+- **Worktrees.** A worktree session merges back only after an explicit yes. A dirty main checkout or a conflict stops the merge, and the worktree and branch are kept.
+- **Edit guard.** While a `/brain` or `/duo` run is in flight, the top-level session cannot edit project files. Subagents and the session's own artefacts are not affected.
 
 The project name's "non-Anthropic" refers to the **worker tier** (Planner / Actor / Reviewer / Actor-Heavy). Brain itself runs on Anthropic Opus 5.5 — the orchestrator's job (multi-turn interrogation, plan reasoning, dispatch decisions, review judgment) benefits from Anthropic's strongest reasoning model. The non-Anthropic workers are where the cost savings come from.
 

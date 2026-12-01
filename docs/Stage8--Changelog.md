@@ -2,8 +2,8 @@
 title: "Stage 8 — Changelog"
 created_at: 2026-06-05--13-00
 created_by: Actor (Claude Haiku 4.5 — via oconona /brain Stage 8 dispatch)
-updated_by: Claude Code (Claude Opus 5.5)
-updated_at: 2026-10-14--15-58
+updated_by: Claude Code (Haiku 5.5 via /brain Actor)
+updated_at: 2026-12-01--12-10
 context: >
   Per-version changelog for Stage 8 of the oconona orchestra
   (Researcher tier + Brain Phase 0 hardening + telemetry counter).
@@ -13,6 +13,47 @@ context: >
 ---
 
 # Stage 8 — Changelog
+
+## v8.9.0 — Anthropic tier profile and CC-parity orchestra (LIVE/STALE, question gates, worktrees, edit guard, orphan events)
+
+**Commits:** `afeccf2` (code), this changelog (docs)
+
+**Version rule.** Minor bump. The release adds features (a deploy-selectable profile, new commands behaviour, new plugin tools and hooks) but breaks nothing: the `default` profile and `/duo` advisory behaviour are unchanged, and the `metadata.orchestra` contract stays at `version: 1`. Precedent: v8.5.0 and v8.7.0 were feature minors with no breaking change. A major bump would need a removed or changed contract.
+
+### Change
+
+- **Tier profiles.** `config/orchestra-tiers.yaml` gains `profiles:` (`default`, `anthropic`). `anthropic` routes the tiers to `amazon-bedrock-eu/eu.anthropic.claude-{sonnet,haiku,opus}-5-5`. `./deploy.sh --tiers <name>` writes `active_profile` into the deployed config. Plain `./deploy.sh` resets it to `default`. Commands pass the model as a runtime `model:` override on every subagent dispatch (Option A); `agents/*.md` are not edited per profile.
+- **Model gate.** `/brain` under `anthropic` is a hard gate in `scripts/session-setup.sh`: Opus 5+ passes, Sonnet 5+ passes with an advisory, anything else stops with `SETUP_FAILED` and creates nothing. `/duo` stays advisory. `default` is unchanged.
+- **Setup script and LIVE / STALE.** `scripts/session-setup.sh` replaces the inline Setup blocks in `brain.md` and `duo-plan.md`. An unfinished session of this project is reported as LIVE or STALE, from the OC session row (`scripts/lib/liveness.sh`, `oc-db.py session-state`). An unreadable DB is LIVE.
+- **Question tool.** Plan approval (`/brain` Phase 1), the verification check-in, the Setup branch and the merge offer use the `question` tool instead of natural-language replies.
+- **Worktree isolation.** `scripts/orchestra-worktree-create.sh` and `-merge.sh`. Plugin tools `orchestra_enter_worktree` and `orchestra_exit_worktree` use `session.move`. The sidecars are `.worktree-path` (required), `.worktree-branch` and `.main-checkout`. The merge refuses a dirty main (`REFUSED_DIRTY`) and never uses `--force` or `-D`.
+- **Plugin edit guard.** `tool.execute.before` denies `edit`, `write`, `patch`, `apply_patch` and `multiedit` for the top-level session while an inflight marker exists. Session-dir artefacts and subagent sessions are exempt. The guard fails open.
+- **Orphan events.** `session.deleted`, `session.execution.failed` and `session.execution.interrupted` for an owned session are appended to `<session dir>/.orphan-events`. Best effort; nothing is cleaned up automatically.
+- **`check-orphans.sh` ported.** One leg (`bfs`/`find`). The `shell-snapshots` leg is dropped: the OC env marker is invisible to `ps` for Apple binaries. See the script header.
+- **Cleanup.** `orchestra-cleanup.sh <session_dir> <outcome>` detects the command from the marker or the `.command` sidecar. The 3-arg form is kept. A worktree session gets `worktree-final.diff`.
+- **Deploy.** Ships `scripts/lib/`, `session-setup.sh`, the worktree scripts and `orchestra-tiers.yaml`. Skips AppleDouble `._*` files.
+
+### Verification
+
+- Phase 0 (read-only, OC 2.4.3): `question`, `session.move`, the worktree API, `subagent` with `model:`, the `session.execution.*` events, and the Bedrock EU 5.5 entries are present on the live server. `session.idle` also exists in 2.4.3, which corrects the 2.0.28-based research note.
+- Script tests: session-setup and liveness 33/33 (temp roots); worktree scratch-repo suite 20/21 (the one failure was a test-side path assertion; the script output was correct); edit guard 23/23 and cleanup 23/23 (mock harnesses); `bash -n`, `node --check`, `py_compile` clean.
+- Live (Mac, OC 2.4.3, `anthropic` profile, deploy #3 exit 0, service restart clean on port 49374):
+  - PASS: question tool; `subagent` dispatch with `model:`; the edit-guard denial, with the turn continuing; `/brain` end to end (Setup `SETUP_OK profile=anthropic`, planner, plan approval, actor, reviewer PASS, telemetry, badge clears); `/duo-plan` to `/duo-act` to cleanup; the worktree flow to `MERGED` (scratch repo).
+  - FAIL: subagent rows under the octmux badge were not rendered in the rows run (start and end events were received).
+  - NOT VERIFIED: `orchestra_exit_worktree` live; descendant permission prompts; the `.orphan-events` writer under a real deletion.
+  - Merge run, first attempt: `CONFLICT_ABORTED` because the worktree branch tracked `__pycache__/*.pyc`. Fixed in the worktree (untrack, take main's `.gitignore`), then `MERGED`.
+
+### Known issues
+
+- **Subagent rows not rendered under the octmux badge.** The events arrive, and the row never draws. Tracked in octmux `docs/TODO.md` (2026-12-01--12-00).
+- **Ad hoc subagent without `model:` under `anthropic` fails.** It falls back to the unreachable `sohoai/glm-5.3-flash`. Operator decision: keep, so the failure is loud.
+- **`preflight-sohoai.sh` is referenced but never invoked.** `brain.md` Prerequisites #4 says it runs in Setup. It is not shipped by `deploy.sh`. Pre-existing.
+- **`default` profile check-tiers hard-fails on hosts without SoHoAI or direct-Anthropic provider entries** (this Mac). Pre-existing. `--tiers anthropic` is unaffected.
+- **Bedrock EU pricing** is assumed equal to direct Anthropic list prices. Unverified against an EU invoice.
+
+### Rollout
+
+Per host: `./deploy.sh --tiers anthropic`, then `"$HOME/Library/Application Support/ai.opencode.desktop/cli/2.4.3-arm64/opencode-cli" service restart`. Revert the profile with `./deploy.sh --tiers default`. A restart drops any attached live octmux session. Full removal and the session-history caveat are in `docs/design.md` (Rollback).
 
 ## v8.8.0 — /brain workflow fixes (reasoning display, `$N` lint, cost labels, prose, badge text); Haiku 4.5 removed
 

@@ -2,8 +2,8 @@
 title: "OpenCode Orchestra — three-tier Brain/Planner/Actor pattern over OpenCode"
 created_at: 20260424-000000
 created_by: OpenCode (Claude Opus 4.7, 1M context)
-updated_by: Claude Code (Claude Haiku 5.5)
-updated_at: 2026-10-14--15-56
+updated_by: Claude Code (Haiku 5.5 via /brain Actor)
+updated_at: 2026-12-01--12-05
 context: >
   Reference architecture for OpenCode Orchestra — a three-tier orchestration
   pattern layered on OpenCode using native subagents. The design supports
@@ -90,12 +90,14 @@ The check happens immediately after Phase 0 Setup runs. It is LLM-enforced: Brai
 
 **Deliberate deviation from `claude-orchestra`.** The upstream `claude-orchestra` project enforces this as a hard gate (STOPs on Haiku, older Sonnet, or non-Anthropic models). `oconona` deliberately downgrades the check to advisory only — the operator's model choice is final, and any model can drive `/brain`. The recommendation is preserved (notice emitted on non-Opus) but never blocks.
 
+**Exception since v8.9.0: the `anthropic` tier profile.** Under `active_profile: anthropic` the `/brain` check is a hard gate, enforced by `scripts/session-setup.sh` (see "Anthropic tier profile and CC-parity orchestra" below). `/duo` stays advisory under both profiles. The default profile is unchanged.
+
 ### Sequential Phase Architecture & gates
 
 | Phase | Gate before | Policy | Mechanism |
 |---|---|---|---|
 | 0 RESEARCH | PLAN | skip | Brain interrogates operator inline (Brain only, not separate agent) |
-| 1 PLAN | IMPLEMENT | **approve (required)** | **Operator approves via natural-language reply** |
+| 1 PLAN | IMPLEMENT | **approve (required)** | **Operator approves via the `question` tool (Approve / Revise / Abandon), since v8.9.0** |
 | 2 IMPLEMENT | REVIEW | follow permission mode | Standard OpenCode approval UX per tool |
 | 3 REVIEW | LOOP/DONE | **auto-loop, cap 3** | Brain counts; surfaces PASS/FIX/BLOCK verdict |
 
@@ -501,6 +503,146 @@ The model within the Sonnet tier has moved forward as Anthropic released new gen
 - Handoff §3: max_tokens ≥ 500 requirement for reasoning models.
 
 ---
+
+## Anthropic tier profile and CC-parity orchestra (v8.9.0)
+
+v8.9.0 ports the claude-orchestra (Claude Code) safety behaviours to OpenCode v2 and adds a deploy-selectable Anthropic tier profile. Everything here is live on OpenCode 2.4.3 (the Mac desktop server) unless marked otherwise. Evidence: `docs/Stage8--Changelog.md` v8.9.0 and the Phase 0 / live-verification notes kept in the orchestra session directory.
+
+### Tier profiles
+
+- **Where.** `config/orchestra-tiers.yaml` has a top-level `profiles:` map. `default` is the SoHoAI-first assignment and is unchanged. `anthropic` routes planner, reviewer and researcher-deep to `amazon-bedrock-eu/eu.anthropic.claude-sonnet-5-5`, actor and researcher to `…claude-haiku-5-5`, and recommends Brain on `…claude-opus-5-5` with `enforcement: hard`. Actor-heavy is not used under this profile.
+- **Selection.** `config/oconona-config.yaml` carries `active_profile: default | anthropic` in the repo copy. `./deploy.sh --tiers <name>` writes that key into the DEPLOYED copy under `~/.config/opencode/orchestra/` only. A plain `./deploy.sh` resets the deployed copy to `default`, which is the rollback path.
+- **Mechanism (Option A).** The commands read the active profile's tier map at Setup (`scripts/session-setup.sh` emits `profile=` and `tier_<name>=` lines) and pass the model as a runtime `model:` override on every `subagent` dispatch. `agents/*.md` are never edited per profile. Under `anthropic`, `[tier — heavy]` is ignored and every Actor step runs on the Actor tier model.
+- **Known consequence (operator decision: keep).** A `subagent` call that omits `model:` under the `anthropic` profile falls back to the agent frontmatter default (`sohoai/glm-5.3-flash` for actor), which is unreachable on the Mac, so the call fails loudly. This was observed once in live testing (an ad hoc subagent without `model:`). It is accepted, not silently worked around.
+- **Audit.** `scripts/check-tiers.py --profile <name>`. Frontmatter equality with `agents/*.md` applies to `default` only. For `anthropic`, the script hard-fails on a missing rate, context-window entry or `amazon-bedrock-eu` provider model. `deploy.sh` audits the profile being deployed, so `--tiers anthropic` does not fail on SoHoAI-only checks.
+- **Pricing assumption.** `scripts/model-rates.yaml` (Bedrock EU block, around line 186) assumes Bedrock EU list prices equal the direct Anthropic list prices. This is unverified against an EU invoice. Revisit if the operator's bill differs.
+- **Default-profile checks on other hosts.** On a host whose `opencode.json` has no SoHoAI or direct-Anthropic provider entries (this Mac's live file uses the `providers{}` shape), the `default` audit hard-fails. This predates v8.9.0. It does not affect `--tiers anthropic`.
+
+### Model gates
+
+| Profile | `/brain` | `/duo` |
+|---|---|---|
+| `default` | Advisory (unchanged) | Advisory |
+| `anthropic` | **Hard gate** in `session-setup.sh` (`MODEL_GATE`): Opus 5+ passes; Sonnet 5+ passes with an `ADVISORY:` line; anything else, or an unresolvable model, prints `SETUP_FAILED` and creates nothing | Advisory (Sonnet 5 recommended, not enforced) |
+
+The gate accepts both spellings: `anthropic/claude-<family>-<N>` and `amazon-bedrock*/(eu.|us.|au.|global.)anthropic.claude-<family>-<N>`. It is read-only and runs before any session directory, sidecar or inflight marker is created, so a gate failure leaves no state. The empty-tier check (`tier_*` empty under `anthropic`) runs first and fails the same way.
+
+### Session setup and LIVE / STALE
+
+`scripts/session-setup.sh <brain|duo> '<title>'` replaces the inline Setup bash that `brain.md` and `duo-plan.md` each carried. Its order is: session id and live model (read-only), tier profile (read-only), preflight gates, detection, creation.
+
+Output is one of:
+
+- `LIVE: <session_dir>` / `STALE: <session_dir>`, one line per unfinished `/brain` or `/duo` session of THIS project (its `.project-dir` matches). Nothing is created or cleaned up. The command asks the operator (question tool): STALE offers finalisation through `orchestra-cleanup.sh <dir> abandoned` and then a re-run. LIVE offers a worktree or abort.
+- `SETUP_OK` followed by `session_dir`, `retention_days` and the profile and tier lines.
+- `SETUP_FAILED: <message>` for a gate or invariant failure.
+
+**Liveness rule** (`scripts/lib/liveness.sh`, `orchestra_classify_marker`). The signal is the OC session row in `~/.local/share/opencode/opencode.db`, read through `scripts/oc-db.py session-state <id>`. Columns used: `time_busy` (a run started), `time_idle` plus `idle_outcome` (`succeeded`, `failed` or `interrupted`; the run ended), `time_archived` (archived or deleted), and `time_updated`.
+
+- LIVE: the row is RUNNING (busy and not idle), at any age. Or it is IDLE or UNKNOWN (pre-state-column database) and `time_updated` is within 30 minutes (`SESSION_STALE_WINDOW_MS`). Or the session cannot be inspected at all (DB missing or locked, schema error, interpreter absent).
+- STALE: no `.oc-session-id`, row MISSING from a readable DB, row ARCHIVED, or IDLE or UNKNOWN beyond the window.
+
+An unreadable DB is LIVE, never STALE: the operator is never offered finalisation of a session that could not be inspected.
+
+This is **weaker than the Claude Code PID check** for idle sessions. A Brain session waiting between turns looks IDLE, so it becomes STALE after 30 minutes of inactivity even if the operator is still at the terminal. The check is therefore a prompt, not proof. The question gate is the backstop.
+
+### CC-parity mapping
+
+| claude-orchestra (Claude Code) | oconona (OpenCode v2) | Notes |
+|---|---|---|
+| `AskUserQuestion` | `question` tool (`questions[]{question, header, options[{label, description}], multiple}`) | Rendered by octmux as QuestionModal. Live: PASS (LIVE1 P-question). |
+| `ExitPlanMode` (plan approval) | `question` gate: Approve / Revise / Abandon in `brain.md` (Phase 1); `/duo-act` is its own approval; plus the plugin edit guard | Plan approval is a gate, not a permission mode. |
+| `EnterWorktree` / `ExitWorktree` | `orchestra_enter_worktree` / `orchestra_exit_worktree` plugin tools, both via `session.move` | Enter writes the sidecars. Exit accepts `action: "keep"` only and never deletes. Enter is refused for subagents. |
+| `settings.json` hooks | Plugin hooks in `plugins/oconona.js`: `tool.execute.before` (edit guard), `tool.execute.after` (badge publish on completed shell calls), event subscription (orphan events) | OpenCode has no settings hooks for this. |
+| `Task` (subagent dispatch) | `subagent` tool with `agent:` and a `model:` override | See Tier profiles. |
+
+### Worktree isolation and merge
+
+**Flow.** `setup` finds a LIVE session of this project. The operator picks Worktree (or Abort). Then:
+
+1. `scripts/orchestra-worktree-create.sh <brain|duo>` runs from the MAIN checkout. Worktrees live at `<project>/.opencode/worktrees/<name>` on a new branch created at main HEAD. It warns (but does not refuse) when main has uncommitted changes; those changes are NOT in the worktree.
+2. `session-setup.sh` runs again with `OPENCODE_PROJECT_DIR` set to the worktree.
+3. `orchestra_enter_worktree {path}` moves the session into the worktree (`session.move`) and writes the sidecars.
+
+**Sidecars** (in the global session dir; written by the enter tool; read by the merge script):
+
+- `.worktree-path`: REQUIRED. The linked worktree. Without it the merge refuses (`MERGE_FAILED`).
+- `.worktree-branch`: optional. Must equal the worktree's current branch.
+- `.main-checkout`: optional. Must equal the root derived from the worktree's git common dir.
+
+**Merge.** At cleanup, the command runs a dirty-main pre-check before offering the merge: `git -C <main> status --porcelain -- . ':(exclude).opencode/worktrees'`. Then, on an explicit Yes, `scripts/orchestra-worktree-merge.sh <session_dir>` commits the worktree, then merges. Outcomes, by first line:
+
+- `MERGED:` (exit 0). Main has the merge commit.
+- `REFUSED_DIRTY:` (exit 2). Main has uncommitted changes. Nothing changed.
+- `CONFLICT_ABORTED:` (exit 3). The merge is aborted and main restored.
+- `MERGE_FAILED:` for a missing or inconsistent sidecar or a non-linked worktree.
+
+The script never uses `--force` or `-D`. Keep and remove are separate operator decisions; a worktree and its branch are kept after any non-MERGED outcome.
+
+**Known merge gotcha.** A worktree branch that tracks generated files (here `__pycache__/*.pyc`) conflicts with main, and the merge aborts with `CONFLICT_ABORTED`. Fix it in the worktree first: untrack the files and take main's `.gitignore`, then re-run the merge. This was hit in live E2E (`E2E.md`, B-merge retry).
+
+**Live status.** The worktree flow ran end to end in the live E2E (Scenario B, octmux): create, enter, Actor edit in the worktree only, merge refused as dirty, then `MERGED` after the fix above. `orchestra_exit_worktree` was not separately exercised live.
+
+### Plugin edit guard
+
+`plugins/oconona.js`, `tool.execute.before`. While `.brain-inflight` or `.duo-inflight` exists in the session dir whose `.oc-session-id` matches the calling session:
+
+- The TOP-LEVEL session may not change project files with `edit`, `write`, `patch`, `apply_patch` or `multiedit`.
+- Writes whose target resolves inside that session dir (`RESEARCH.md`, `PLAN.md`, `TASKS.json`, `review-comments.md`, `.outcome`, and so on) are allowed. Symlinks are resolved.
+- Subagent sessions (a `parentID` is set) are never blocked. This is how Actor and Reviewer keep working.
+- `bash` is NOT blocked. It cannot be policed by name, and the CC guard does not block it either.
+- Any internal error fails OPEN and is logged. A patch whose target list cannot be read is denied.
+
+**Live behaviour (verified, OC 2.4.3).** The denial is visible to the model as a tool error, and the turn continues. The denial text is `oconona: /brain|/duo is active — …`, not a literal token. Scenario C of the E2E (guard during `/brain`) was skipped; the guard was verified with LIVE1 P1 instead.
+
+### Orphan events and check-orphans
+
+- **Orphan events (best effort).** Subscribed at plugin load. `session.deleted`, `session.execution.failed` and `session.execution.interrupted` for a session that owns an inflight marker are appended as one line each to `<session dir>/.orphan-events`. Nothing is cleaned up automatically. The subscription's iterable shape was not confirmed live; treat the file as best-effort evidence.
+- **`scripts/check-orphans.sh`** (bash 3.2, port of the CC check). It has one leg: a filesystem walk for `bfs` and `find` processes. The CC `shell-snapshots` leg was DROPPED: the OC shell tool sets `OPENCODE_SESSION_ID` in each command's environment, but macOS `ps -E` shows environments only for non-Apple binaries, so the marker is invisible for `sleep`, `bash` and `find`. It can be re-added when a process-tree check from the `opencode-cli serve` pid is verified.
+
+### Cleanup
+
+`scripts/orchestra-cleanup.sh` has two forms:
+
+- `orchestra-cleanup.sh <session_dir> <outcome>`: the command is detected from the inflight marker, or from the `.command` sidecar when the marker is already gone. If both markers exist, it refuses.
+- `orchestra-cleanup.sh <session_dir> <command> <outcome>`: the legacy explicit form. Still supported.
+
+When `.worktree-path` exists, cleanup first writes `worktree-final.diff` (`git diff HEAD` of the worktree plus untracked files). Failures go to `.cleanup-error` and never stop the cleanup. The worktree sidecars are never changed here.
+
+Caveat: a re-run of the 2-arg form re-summarises the live OC session in `.oc-session-id`, so telemetry counts later dispatches in that session too. This is expected for an OC-DB-sourced summary.
+
+### Session-dir files added in v8.9.0
+
+`.command`, `.orphan-events`, `.worktree-path`, `.worktree-branch`, `.main-checkout`, `worktree-final.diff`, `.cleanup-error`, `.cleanup-in-progress`. See `docs/oconona--provider-contract-details.md`.
+
+### Live verification (OC 2.4.3, Mac, anthropic profile)
+
+- **Primitives (Phase 0, read-only).** `question`, `session.move`, the worktree API, `subagent` with `model:`, the five `session.execution.*` and `session.deleted` events, and the Bedrock EU Anthropic 5.5 entries all present in the live server.
+- **Deploy.** `./deploy.sh --tiers anthropic` deployed and the OC service restarted cleanly (the port is unchanged).
+- **Verified live.** The question tool; the guard denial with the turn continuing; `/brain` end to end (setup, planner, plan approval, actor, reviewer PASS, telemetry, badge clears); the worktree flow through the merge (after the fix above).
+- **Not verified live.** Subagent rows appearing under the badge. The Actor finished too fast to observe in most runs, and in the rows run (51 captures) the subagent row never rendered, although the start and end events were received. This is an octmux rendering issue, tracked in octmux `docs/TODO.md` (entry 2026-12-01--12-00). Descendant permission prompts were not seen.
+
+### Rollback
+
+Back up before any change. The backup from this release, `/tmp/oc-config-backup-20261130T205338Z`, is in `/tmp` and will not survive a reboot.
+
+- **Revert the tier profile only.** `./deploy.sh --tiers default`, then restart the OC service. Note: on this Mac the default profile's models (SoHoAI, direct-Anthropic) are not available, so default-profile subagents will fail. Use this only on a host where they are.
+- **Full removal.** Stop octmux sessions first. Copy `~/.config/opencode/orchestra/sessions` somewhere safe if you want the session history. Then remove the deployed files and restart the server:
+
+  ```
+  rm -rf ~/.config/opencode/{agents,commands,scripts,plugins,orchestra}
+  rm -f ~/.config/opencode/AGENTS.md   # deploy.sh creates it empty when absent, then injects the orchestra-guard block
+  "$HOME/Library/Application Support/ai.opencode.desktop/cli/2.4.3-arm64/opencode-cli" service restart
+  ```
+
+  The `rm -rf` line deletes the orchestra session directories (PLAN.md, TASKS.json, telemetry.json). Take that copy first.
+- **Session history caveat.** OpenCode's own session database (`~/.local/share/opencode/opencode.db`) is not touched by any of the above. Old sessions keep their parent and child records, and removing the plugin does not remove them. Pruning them is a separate, manual step.
+
+### Known issues
+
+- **Subagent rows not rendered under the octmux badge** (see Live verification). Tracked in octmux `docs/TODO.md`.
+- **`preflight-sohoai.sh` is referenced but never invoked.** `commands/brain.md` Prerequisites #4 says it runs during Setup. The script exists in the repo (`scripts/preflight-sohoai.sh`), but `deploy.sh` does not ship it and no command calls it, so the deployed tree lacks it. Pre-existing. It is advisory, so it does not block; the reference should be removed or the script wired in.
+- **Descendant permission prompts** were not observed in the live runs. Not verified.
 
 ## Known platform issues
 
