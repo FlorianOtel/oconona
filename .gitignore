@@ -21,6 +21,8 @@ __pycache__/
 
 # Editor / OS
 .DS_Store
+# macOS AppleDouble artefacts (NFS / external volumes)
+._*
 *~
 *.swp
 utils/codebase_snapshot.md

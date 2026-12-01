@@ -1,5 +1,5 @@
 ---
-description: Full pipeline — Brain interrogates (Phase 0 inline), then dispatches Planner → Actor → Reviewer subagents. For multi-step work warranting research + plan + review. Operator approves the plan via natural-language reply.
+description: Full pipeline — Brain interrogates (Phase 0 inline), then dispatches Planner → Actor → Reviewer subagents. For multi-step work warranting research + plan + review. Operator approves the plan via the `question` tool (Approve / Revise / Abandon).
 ---
 
 # /brain — research → plan → implement → review
@@ -17,7 +17,7 @@ No separate sessions.  No multi-run registry. If the operator wants a parallel `
 
 ### Pipeline ownership of the plan
 
-The authoritative plan is produced by the **Planner subagent** (`subagent` tool, `agent: planner`) and persisted by you to `${SESSION_DIR}/PLAN.md` via `Bash` atomic-rename. The operator approves it via a natural-language reply — no OC tool is called to gate the transition; approval is purely the operator's reply text.
+The authoritative plan is produced by the **Planner subagent** (`subagent` tool, `agent: planner`) and persisted by you to `${SESSION_DIR}/PLAN.md` via `Bash` atomic-rename. The operator approves it through the OpenCode `question` tool (Approve / Revise / Abandon, § Plan approval gate). The plan is not active until that `question` answer is `Approve`.
 
 If you find yourself about to compose the plan in your reply text or write `PLAN.md` yourself with `Edit`/`Write`, **stop** — dispatch Planner via the `subagent` tool instead.
 
@@ -26,6 +26,8 @@ If you find yourself about to compose the plan in your reply text or write `PLAN
 Before any `Edit`, `Write`, or code-modifying `Bash` call, ask: does `.brain-inflight` exist in any `${HOME}/.config/opencode/orchestra/sessions/*/`? If yes, and the change is to project code (not session-dir artefacts: `RESEARCH.md`, `PLAN.md`, `TASKS.json`, `review-comments.md`, `.outcome`, `state.env`), you are about to violate the pipeline. Code changes go through the **Actor subagent** (`subagent` tool, `agent: actor`). Stop and dispatch Actor, or run `/brain-abandon` to exit cleanly.
 
 Session-dir artefacts written directly via `Bash` heredoc are exempt from this rule. Project code is not.
+
+`orchestra_enter_worktree` and `orchestra_exit_worktree` are the OpenCode worktree tools (registered by the oconona plugin). They are not project edits: they only move the session's directory and write the worktree sidecars into the session dir. They are **allowed during the pipeline** and must be called when a step names them. The worktree itself is created by `orchestra-worktree-create.sh`, never by these tools. Both are refused in subagent sessions.
 
 ### Negative examples — these are pipeline violations
 
@@ -37,6 +39,14 @@ Session-dir artefacts written directly via `Bash` heredoc are exempt from this r
 
 Each of these means a `subagent`-tool dispatch was skipped. If you catch yourself about to do any of them, stop and dispatch the appropriate subagent.
 
+### Interim results — a completion notice is not a completion
+
+A subagent's completion notice can say that the agent stopped with background work of its own still running, so the result in front of you may be **partial**. Its row also stays listed until that work exits. The first point matters more.
+
+- **Treat the result as interim.** Do NOT persist it into `RESEARCH.md`, a verdict synthesis, or a Planner brief as settled. Re-dispatch, or verify the load-bearing claim yourself, before building on it. A researcher that returned early may have returned less than it found.
+- **Run `check-orphans.sh`** (deployed at `~/.config/opencode/scripts/check-orphans.sh`; report only). A subagent's own "I cleaned up" is the least-checked claim in its report. Do not pass `--kill` from inside a run; the operator decides.
+- **Establish what is still running before you stop anything.** OpenCode has no `ListAgents` and no `TaskStop`. Check the subagent rows in octmux for this run. A row that still shows a subagent is not proof that it is working, and one that is working will lose its work if it is killed. If a subagent must be ended, ask the operator; do not improvise a stop.
+
 ## When to use /brain vs /duo
 
 | Situation | Use |
@@ -46,7 +56,9 @@ Each of these means a `subagent`-tool dispatch was skipped. If you catch yoursel
 
 ## Prerequisites
 
-1. **Model recommendation (ADVISORY only — never blocks):** Brain runs best on Anthropic Opus 5.5. The pipeline subagents use non-Anthropic models by design; Brain itself benefits from stronger reasoning. This is a **soft recommendation, not a gate** — any model is permitted. After the Setup Bash block writes `${OPENCODE_ORCHESTRA_SESSION_DIR}/.oc-current-model` (sourced from OC's live model — the `session_v2` row on v2, or `/session.model` over HTTP on the v1 legacy path — the authoritative current model, immune to `/model`-swap staleness), read it and emit the appropriate one-line notice, then proceed:
+1. **Model check — profile-aware.** Read `profile=` from the Setup output. `profile=anthropic` → the **HARD GATE** below, which Setup itself enforces. `profile=default` (or any other value) → apply the advisory below, unchanged.
+
+   **Under `profile=default` — ADVISORY only, never blocks:** Brain runs best on Anthropic Opus 5.5. The pipeline subagents use non-Anthropic models by design; Brain itself benefits from stronger reasoning. This is a **soft recommendation, not a gate** — any model is permitted. After Setup writes `<SESSION_DIR>/.oc-current-model` (sourced from OC's live model — the `session_v2` row on v2, or `/session.model` over HTTP on the v1 legacy path — the authoritative current model, immune to `/model`-swap staleness), read it and emit the appropriate one-line notice, then proceed:
 
    - File contains `anthropic/claude-opus-5-5` (or the legacy spelling `anthropic/claude-opus-5.5`, or a newer/higher-capability Anthropic model id under `anthropic/`) → proceed silently (no notice).
    - File contains any other value (Sonnet 5 / Sonnet 4.6 / Sonnet 4.5 / Haiku / non-Anthropic / unknown) → emit a single-line advisory and proceed, substituting the live `<providerID>/<model.id>` for `[MODEL-ID]`:
@@ -55,188 +67,112 @@ Each of these means a `subagent`-tool dispatch was skipped. If you catch yoursel
 
    **Why not just read system context (legacy mechanism, retained as fallback):** the "The exact model ID is…" line is a session-prompt snapshot frozen at session creation. OC's `/model` slash command does not re-render the system prompt — it only re-routes subsequent API calls — so after a mid-session model swap the snapshot is stale. OC's `/session.model` is updated on swap, so it is the live source of truth.
 
-   This is a deliberate deviation from `claude-orchestra`, where the same check is a hard gate (STOP on Haiku/older Sonnet/non-Anthropic). In `oconona` the operator's choice is final.
+   Under `profile=default` this is a deliberate deviation from `claude-orchestra`, where the same check is a hard gate (STOP on Haiku/older Sonnet/non-Anthropic). In `oconona` the operator's choice is final under the default profile.
+
+   **Under `profile=anthropic` — HARD GATE, enforced by `session-setup.sh`.** The model check runs inside Setup, before anything is created (no session directory, sidecar or marker) and before the LIVE/STALE report. Do not re-check it here. Act on Setup's first line:
+
+   - `SETUP_FAILED: MODEL_GATE: <model> — …` → Setup stopped with nothing created. **Stop**; report the line verbatim. The operator switches with `/model <brain_model>` and re-runs `/brain`.
+   - `SETUP_FAILED: MODEL_GATE: unresolved — …` → the live model could not be read. **Stop**; report the line verbatim and ask the operator to confirm they are on Opus 5 or Sonnet 5 before re-running.
+   - `SETUP_OK` followed by an `ADVISORY:` line (Sonnet 5, minimum met) → relay the advisory, then proceed.
+   - `SETUP_OK` with no `ADVISORY:` line (Opus 5) → proceed silently.
+
+   Setup classifies the session's live model. "Anthropic Opus/Sonnet ≥ 5" means `anthropic/claude-(opus|sonnet)-[5-9]…` or `amazon-bedrock*/(eu.|us.|au.|global.)?anthropic.claude-(opus|sonnet)-[5-9]…`, under either spelling (`5-5` or `5.5`). Haiku, non-Anthropic, Anthropic models below 5, and unresolvable models all fail the gate. Under this profile an empty `tier_*` value also fails Setup (`SETUP_FAILED`): the deployed tier map is missing, so the operator must run `./deploy.sh --tiers anthropic`.
 
 2. **Permission mode.** octmux's permission mode (cycled with **Shift-TAB**: `ask` / `allow` / `deny`) is the operator's tool-approval posture for Phase 2 Actor calls. Default `ask` (yellow) — modal per call — is recommended for supervised review; `allow` (green) for trusted plans. `deny` (red) is incompatible with `/brain` because it would reject Planner's `subagent` dispatch in Phase 1. No "plan mode" prerequisite exists in OC; do not gate `/brain` on a mode that does not exist.
 3. **Bypass-flattens-down caveat.** If the operator is on permission mode `allow` (green), Actor's tool calls run uninterrupted. Document but do not refuse — this is the operator's choice. Note that subagent frontmatter `permissions:` rules still take precedence: an action denied by an agent's `permissions:` block cannot be authorised by any permission mode (e.g., Planner remains read-only even under `allow`).
 4. **SoHoAI reachability (ADVISORY only — never blocks).** Run `~/.config/opencode/scripts/preflight-sohoai.sh` once during Setup (it is a Bun probe, NOT curl). Exit 0 → proceed silently. Exit 1 → emit a single-line advisory that Planner/Actor on `sohoai/*` will fail with `FailedToOpenSocket` (macOS Local Network privacy for the server's launch context — see `docs/design.md` KP-3) and offer to switch the worker tier to an Anthropic override. Exit 2 → proceed silently (cannot probe). A passing `curl` is **not** evidence of reachability: curl is Apple-signed and exempt.
 
-## Setup — per-invocation artifact directory + housekeeping
+## Setup — per-invocation session directory + housekeeping
 
-Before Phase 0 begins, create a fresh per-invocation subdirectory under `~/.config/opencode/orchestra/sessions/`, export its path as an environment variable that subagents read for artifact paths, and lazily clean up any subdirs older than the configured retention window.
+Before Phase 0 begins, open the session: create the per-invocation session directory, write the `.brain-inflight` marker and the status-line badge state, run the model and tier gates, and reap session dirs past the retention window. All of this lives in one script, `session-setup.sh`.
 
-Run via `Bash`:
+Run **exactly this one command** via `Bash`, verbatim, as a single call. Do **not** inline, shorten, reorder or re-implement any of its steps yourself. Skipping a step (the harness session sidecar, the model gate, the marker) leaves the session half-opened and the badge and gates wrong.
+
+Replace `<task description>` with the operator's task text. The script strips single quotes and truncates the title itself. If the text contains a single quote, wrap it as `'...'\''...'`.
 
 ```bash
-# OPENCODE_PROJECT_DIR may be unset in Bash subprocesses — resolve it first.
-OPENCODE_PROJECT_DIR="$(realpath "${OPENCODE_PROJECT_DIR:-$(pwd)}" 2>/dev/null || echo "${OPENCODE_PROJECT_DIR:-$(pwd)}")"
-# 1. Read retention window from config (default 30 if not set / not parseable).
-SESSIONS_ROOT="${HOME}/.config/opencode/orchestra/sessions"
-_parse_retention() {
-  awk '
-    /^housekeeping:/ { in_hk = 1; next }
-    in_hk && /^[^ ]/ { in_hk = 0 }
-    in_hk && /session_retention_days:/ {
-      sub(/^[^:]*:/, "");
-      gsub(/[^0-9]/, "");
-      print;
-      exit
-    }
-  ' "${1}" 2>/dev/null
-}
-# Precedence: global default > hardcoded 30.
-RETENTION_DAYS=$(_parse_retention "${HOME}/.config/opencode/orchestra/oconona-config.yaml")
-RETENTION_DAYS="${RETENTION_DAYS:-30}"
-
-# 2. Lazy cleanup: drop session subdirs older than RETENTION_DAYS days.
-if [ -d "${SESSIONS_ROOT}" ]; then
-  find "${SESSIONS_ROOT}" -mindepth 1 -maxdepth 1 -type d \
-       -mtime +"${RETENTION_DAYS}" -exec rm -rf {} + 2>/dev/null
-fi
-
-# Refuse if another .brain-inflight exists in the same project.
-# Per-project filter: read each candidate's .project-dir and compare realpath.
-# Missing .project-dir → skip (legacy or write race; conservative default).
-_CURRENT_PROJECT="$(realpath "${OPENCODE_PROJECT_DIR:-$(pwd)}" 2>/dev/null || echo "${OPENCODE_PROJECT_DIR:-$(pwd)}")"
-ACTIVE_DIR=""
-if [ -d "${SESSIONS_ROOT}" ]; then
-    while IFS= read -r inflight; do
-        [ -z "$inflight" ] && continue
-        candidate_dir="$(dirname "$inflight")"
-        candidate_project="$(head -1 "${candidate_dir}/.project-dir" 2>/dev/null)"
-        [ -z "$candidate_project" ] && continue
-        candidate_real="$(realpath "$candidate_project" 2>/dev/null || echo "$candidate_project")"
-        if [ "$candidate_real" = "$_CURRENT_PROJECT" ]; then
-            ACTIVE_DIR="$candidate_dir"
-            break
-        fi
-    done < <(find "${SESSIONS_ROOT}" -mindepth 2 -maxdepth 2 -name '.brain-inflight' 2>/dev/null)
-fi
-if [ -n "${ACTIVE_DIR}" ]; then
-    echo "REFUSE: an active /brain session already exists in this project at:"
-    echo "  ${ACTIVE_DIR}"
-    echo "Run /brain-abandon to cancel it, or wait for it to complete."
-    exit 0
-fi
-
-# 3. Create fresh per-invocation subdir.
-SESSION_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-SESSION_DIR="${SESSIONS_ROOT}/${SESSION_ID}"
-mkdir -p "${SESSION_DIR}"
-export OPENCODE_ORCHESTRA_SESSION_DIR="${SESSION_DIR}"
-# Write .brain-inflight marker in the same shell so SESSION_DIR is available.
-# Content is the full badge string (prefix + title) stored verbatim.
-# Stays live through Phase 0/1/2/3; removed by the cleanup block (PASS / abandon /
-# block branches) or by /brain-abandon.
-printf '%s' "orchestra -> brain <task title, ≤30 chars, no single-quotes>" \
-  > "${SESSION_DIR}/.brain-inflight.tmp"
-mv -f "${SESSION_DIR}/.brain-inflight.tmp" "${SESSION_DIR}/.brain-inflight"
-printf '%s\n' "${OPENCODE_PROJECT_DIR:-$(pwd)}" > "${SESSION_DIR}/.project-dir"
-# Sanity check: warn if OC daemon was anchored at $HOME with no project context.
-# Operator likely launched octmux from a project dir but OC's session.directory
-# is the daemon's cwd, so relative paths won't resolve where they expect.
-if [ "$(realpath "${OPENCODE_PROJECT_DIR:-$(pwd)}")" = "$(realpath "$HOME")" ] && \
-   ! git -C "$HOME" rev-parse --show-toplevel >/dev/null 2>&1; then
-    echo "WARN: OC daemon cwd is \$HOME (${HOME}). Relative paths in your /brain prompt"
-    echo "WARN: resolve against \$HOME, not octmux's launch directory. Use absolute paths,"
-    echo "WARN: or restart OC from a project root (systemctl --user restart opencode-server)."
-fi
-# Python venv location differs per platform: Linux keeps it under ~/Gin-AI,
-# macOS under ~/.python-3.12. Keep this block identical across all files that use it.
-# Resolved here, before the session-id block, because the v2 live-model lookup
-# below runs under this interpreter.
-case "$(uname -s)" in
-    Darwin) PYVENV="$HOME/.python-3.12" ;;
-    *)      PYVENV="$HOME/Gin-AI/.Gin-AI-python-3.12" ;;
-esac
-
-# Resolve the current OC session ID + live model.
-#
-# v2 (primary): OpenCode v2's `shell` tool exports OPENCODE_SESSION_ID into bash
-# subprocesses, so the session ID is read straight from the environment. The live
-# model comes from the session_v2 row through the deployed oc-db.py helper:
-# get_session() fetches the row and _parse_model_full() renders "providerID/id".
-# The row's model column is updated on /model swaps, so it stays live.
-#
-# v1 legacy (fallback when OPENCODE_SESSION_ID is unset): OC 1.15.11 did not export
-# a session ID into bash subprocesses, so the HTTP API is queried instead. It picks
-# the most-recently-updated top-level (parentID null) session in this directory,
-# which is the one running our setup. Its `.model` fields are also live.
-if [ -n "${OPENCODE_SESSION_ID:-}" ]; then
-    # v2 primary branch.
-    _OC_SESSION_ID="${OPENCODE_SESSION_ID}"
-    # The inline Python loads oc-db.py by file path, because its hyphenated name
-    # cannot be imported as a module. Any failure prints nothing, so the advisory
-    # falls back to the system-context path.
-    _OC_MODEL_KEY=$(OC_SID="$_OC_SESSION_ID" "$PYVENV/bin/python3" - 2>/dev/null <<'PYEOF'
-import importlib.util
-import os
-import sys
-from pathlib import Path
-
-db_path = Path.home() / ".config/opencode/scripts/oc-db.py"
-if not db_path.exists():
-    sys.exit(0)
-spec = importlib.util.spec_from_file_location("oc_db", db_path)
-oc_db = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(oc_db)
-try:
-    row = oc_db.get_session(os.environ["OC_SID"])
-except Exception:
-    # DB missing, schema mismatch, or session absent: print nothing.
-    row = None
-if row is None:
-    sys.exit(0)
-print(oc_db._parse_model_full(row.get("model")))
-PYEOF
-)
-else
-    # v1 legacy branch: HTTP lookup, unchanged from the pre-v2 pipeline.
-    _OC_PORT="${OPENCODE_PORT:-4096}"
-    _OC_DIR="$(realpath "${OPENCODE_PROJECT_DIR:-$(pwd)}" 2>/dev/null || pwd)"
-    _OC_SESSION_TSV=$(curl -sS -H "x-opencode-directory: ${_OC_DIR}" "http://localhost:${_OC_PORT}/session" 2>/dev/null \
-        | jq -r --arg dir "$_OC_DIR" '
-            [.[] | select(.parentID == null and .directory == $dir)]
-            | sort_by(.time.updated) | last
-            | [.id // "", .model.providerID // "", .model.id // ""] | @tsv' 2>/dev/null)
-    _OC_SESSION_ID="$(printf '%s' "${_OC_SESSION_TSV}" | cut -f1)"
-    _OC_MODEL_PROVIDER="$(printf '%s' "${_OC_SESSION_TSV}" | cut -f2)"
-    _OC_MODEL_ID="$(printf '%s' "${_OC_SESSION_TSV}" | cut -f3)"
-    _OC_MODEL_KEY=""
-    if [ -n "${_OC_MODEL_PROVIDER:-}" ] && [ -n "${_OC_MODEL_ID:-}" ]; then
-        _OC_MODEL_KEY="${_OC_MODEL_PROVIDER}/${_OC_MODEL_ID}"
-    fi
-fi
-printf '%s\n' "${_OC_SESSION_ID:-}" > "${SESSION_DIR}/.oc-session-id"
-[ -z "$_OC_SESSION_ID" ] && echo "WARN: telemetry-summarize: .oc-session-id will be empty — check /session endpoint or header" >&2
-# Live model for the Prerequisites #1 advisory. Atomic write; empty file signals
-# lookup failure → advisory falls back to reading system context (legacy path).
-if [ -n "${_OC_MODEL_KEY:-}" ]; then
-    printf '%s\n' "${_OC_MODEL_KEY}" > "${SESSION_DIR}/.oc-current-model.tmp"
-    mv -f "${SESSION_DIR}/.oc-current-model.tmp" "${SESSION_DIR}/.oc-current-model"
-else
-    : > "${SESSION_DIR}/.oc-current-model"
-fi
-# Snapshot OC parent cost+tokens at session start (A1 attribution).
-# Written AFTER .oc-session-id so the ID is available.
-# Fallback: if snapshot fails (DB miss, session not yet in DB),
-# write an empty sentinel so cleanup knows setup ran but snapshot failed.
-if [ -n "${_OC_SESSION_ID:-}" ]; then
-    _SNAP_JSON=$(OC_SID="$_OC_SESSION_ID" "$PYVENV/bin/python3" \
-        "${HOME}/.config/opencode/scripts/oc-snapshot.py" 2>/dev/null)
-    if [ -n "${_SNAP_JSON:-}" ]; then
-        printf '%s\n' "$_SNAP_JSON" > "${SESSION_DIR}/.parent-snapshot-start.tmp"
-        mv -f "${SESSION_DIR}/.parent-snapshot-start.tmp" "${SESSION_DIR}/.parent-snapshot-start"
-    else
-        printf '{}' > "${SESSION_DIR}/.parent-snapshot-start.tmp"
-        mv -f "${SESSION_DIR}/.parent-snapshot-start.tmp" "${SESSION_DIR}/.parent-snapshot-start"
-    fi
-fi
-echo "session_dir=${SESSION_DIR}"
-echo "retention_days=${RETENTION_DAYS}"
+bash "$HOME/.config/opencode/scripts/session-setup.sh" brain '<task description>'
 ```
 
-Print the session_dir to the operator so they can locate artifacts later.
+Act on the output, by its first line:
+
+- `SETUP_FAILED: <msg>` → **stop now**; report the message verbatim. Nothing was created, or the partial marker was removed. Do not repair or hand-write the markers. Typical causes: `MODEL_GATE` under the anthropic profile (the operator switches with `/model`, then re-runs `/brain`), or an empty `tier_*` (run `./deploy.sh --tiers anthropic`).
+- `LIVE: <dir>` or `STALE: <dir>` lines (one per unfinished session; there may be several) → another /brain or /duo session exists in this project, and **nothing has been created**. Go to § Setup branching below.
+- `SETUP_OK` → proceed. If an `ADVISORY:` line follows, relay it to the operator. Capture the `session_dir=...` line and the `profile=` and `tier_*` / `brain_*` lines, and print `session_dir=...` to the operator so they can locate artifacts later. Use the captured literal `session_dir` path wherever this command later writes `<SESSION_DIR>`. Setup exports no env var; nothing from it persists into later Bash calls.
+
+### Setup branching — another session exists
+
+Each `LIVE:` / `STALE:` line names one unfinished session dir. `LIVE` means its OpenCode session is still running, or cannot be inspected at all. `STALE` means its session is idle past the 30-minute window, archived, or missing. Handle the lines in this order. Use the OpenCode `question` tool for every operator prompt.
+
+1. **Each `STALE:` line.** Ask:
+
+```
+question tool invocation:
+  questions:
+    - question: "Session <dir> has no running OpenCode session. Finalise it as abandoned now?"
+      header: "Stale session"
+      multiple: false
+      options:
+        - label: "Yes, finalise"
+          description: "Run orchestra-cleanup.sh on that session with outcome=abandoned"
+        - label: "No, leave it"
+          description: "Keep it as declined; it still blocks this session"
+```
+
+   - Yes → derive the mode from the inflight marker in that dir, then run the cleanup script on it:
+     ```bash
+     if [ -f "<dir>/.brain-inflight" ]; then M=brain; else M=duo; fi
+     ~/.config/opencode/scripts/orchestra-cleanup.sh "<dir>" "$M" abandoned
+     ```
+   - No → treat as declined and go on to item 2.
+
+2. **Any `LIVE:` line, or any `STALE:` line the operator declined.** Ask, naming every such dir in the question:
+
+```
+question tool invocation:
+  questions:
+    - question: "Another /brain or /duo session is live in this project (<dir>). Run this session in an isolated git worktree, or abort?"
+      header: "Session conflict"
+      multiple: false
+      options:
+        - label: "Worktree"
+          description: "Create a git worktree of this project on a new branch and run this session there. The main checkout is not touched."
+        - label: "Abort"
+          description: "Stop now. Nothing has been created by this run."
+```
+
+   - **Worktree** → run steps a–d below, in order. Nothing has been created by this run before step b.
+   - **Abort** → stop and report the dirs. Nothing has been created by this run.
+
+   **Worktree steps** (the current directory is the main checkout at this point):
+
+   a. Run exactly this, as one `Bash` call:
+      ```bash
+      bash "$HOME/.config/opencode/scripts/orchestra-worktree-create.sh" brain
+      ```
+      - `WORKTREE_FAILED: <msg>` → **stop now**; report the message verbatim.
+      - `WORKTREE_OK` → followed by `worktree_path=...` and `branch=...`. Capture both literal values. If `WARN_UNCOMMITTED:` lines follow, relay them to the operator: uncommitted main-checkout changes are **not** in the worktree.
+
+   b. Re-run the setup command from § Setup with the worktree as the project root, as one `Bash` call (same `brain` mode and task text):
+      ```bash
+      OPENCODE_PROJECT_DIR="<worktree_path>" bash "$HOME/.config/opencode/scripts/session-setup.sh" brain '<task description>'
+      ```
+      Setup takes the project from `OPENCODE_PROJECT_DIR` and compares it against each session's `.project-dir`, so the main checkout's live session is not reported. Expect `SETUP_OK`. Any other first line → stop and report it verbatim. Capture the `session_dir=...` line.
+
+   c. Call `orchestra_enter_worktree` with `path=<worktree_path>`. Call it after step b so the session dir exists for the sidecars. Its result must start with `Session moved to worktree:` and contain no `WARN:` line. A `WARN:` line (for example `WARN: no session dir with .oc-session-id=...`) or a tool error → **stop and report** it verbatim. The session dir and its marker already exist; the operator can finalise them with `/brain-abandon`. The move takes effect at the next step boundary: until the result is confirmed, use absolute paths under `<worktree_path>` for project files and for `Bash` calls.
+
+   d. Print `session_dir=...`, `worktree_path=...` and `branch=...` to the operator.
+
+3. **Only when every `STALE:` line was finalised and no `LIVE:` line exists.** Re-run the identical setup command (same mode and task text) once, as a single `Bash` call, and expect `SETUP_OK`. Any other first line → stop and report it verbatim. Do not loop: a second conflict is reported, not prompted again.
+
+If the `question` tool errors or is unavailable, ask the same question in prose and wait for an unambiguous reply.
+
+---
+
+**Tier profile dispatch rule (applies to every `subagent` call in this command).** Carry the `profile=`, `tier_*=` and `brain_*` values from the Setup output into your context. The `model:` line in each dispatch template below is conditional on the profile:
+
+- `profile=default` → **omit** the `model:` line entirely. The agent's frontmatter decides the model. This is the unchanged default behaviour.
+- `profile=anthropic` → pass `model: <tier value>` (the runtime override, `providerID/modelID`) on every dispatch. The `[tier — heavy]` annotation is ignored; `actor-heavy` is never dispatched under this profile.
 
 ---
 
@@ -259,6 +195,7 @@ Escalate to `researcher-deep` for: multi-file reasoning (e.g. event interleaving
 ```
 subagent tool invocation:
   agent: researcher          # or researcher-deep for escalation
+  model: <tier_researcher, or tier_researcher_deep when escalating — ONLY under profile=anthropic; under profile=default OMIT this line>
   description: <one-liner naming the hypothesis being verified>
   prompt: |
     Hypothesis to verify (binary-answerable factual claim):
@@ -292,9 +229,24 @@ When researcher verdicts return:
 
 #### Verification budget (soft check-in)
 
-After ~3 dispatch rounds in a single Phase 0, pause and ask the operator:
+After ~3 dispatch rounds in a single Phase 0, pause and ask the operator with the `question` tool (binary choice; the Phase 0 dialogue itself stays prose):
 
-> "Verification has dispatched N researchers across M rounds. Is this still grounding the discussion, or should we re-frame the question?"
+```
+question tool invocation:
+  questions:
+    - question: "Verification has dispatched N researchers across M rounds. Is this still grounding the discussion, or should we re-frame the question?"
+      header: "Verification budget"
+      multiple: false
+      options:
+        - label: "Still grounding — continue"
+          description: "Keep dispatching researchers on the current question"
+        - label: "Re-frame the question"
+          description: "Pause verification and restate the question with the operator"
+```
+
+If the operator picks "Still grounding — continue", continue Phase 0. If they pick "Re-frame the question", return to prose dialogue and re-interrogate before any further dispatch.
+
+If the `question` tool errors or is unavailable, ask the same question in prose and wait for the reply.
 
 No hard cap — the soft check-in is a guard against unbounded interrogation, not a ceiling on legitimate deep-dives.
 
@@ -343,7 +295,7 @@ Do not pre-emptively end Phase 0 just because the operator gave a one-line task.
 Write `RESEARCH.md` via atomic-rename to the session directory:
 
 ```bash
-cat > "${OPENCODE_ORCHESTRA_SESSION_DIR}/RESEARCH.md.tmp" <<'EOF'
+cat > "<SESSION_DIR>/RESEARCH.md.tmp" <<'EOF'
 # Research — <session_id>
 
 ## Goal
@@ -376,7 +328,7 @@ cat > "${OPENCODE_ORCHESTRA_SESSION_DIR}/RESEARCH.md.tmp" <<'EOF'
 ## Open questions
 - ... (or "none" if all settled)
 EOF
-mv -f "${OPENCODE_ORCHESTRA_SESSION_DIR}/RESEARCH.md.tmp" "${OPENCODE_ORCHESTRA_SESSION_DIR}/RESEARCH.md"
+mv -f "<SESSION_DIR>/RESEARCH.md.tmp" "<SESSION_DIR>/RESEARCH.md"
 ```
 
 **Before dispatching Planner, pause and present a summary to the operator.** After writing RESEARCH.md, do the following in your response text:
@@ -411,6 +363,7 @@ The session subdirectory is preserved (PLAN.md may not exist; RESEARCH.md is int
 ```
 subagent tool invocation:
   agent: planner
+  model: <tier_planner — ONLY under profile=anthropic; under profile=default OMIT this line>
   description: <one-liner describing the planning task>
   prompt: |
     Session directory (absolute path): <SESSION_DIR>
@@ -433,19 +386,38 @@ Planner is **purely read-only** by its `permissions:` block (a deny-all baseline
 After Planner returns, persist its plan via `Bash`:
 
 ```bash
-cat > "${OPENCODE_ORCHESTRA_SESSION_DIR}/PLAN.md.tmp" <<'EOF'
+cat > "<SESSION_DIR>/PLAN.md.tmp" <<'EOF'
 [full plan text returned by Planner]
 EOF
-mv -f "${OPENCODE_ORCHESTRA_SESSION_DIR}/PLAN.md.tmp" "${OPENCODE_ORCHESTRA_SESSION_DIR}/PLAN.md"
+mv -f "<SESSION_DIR>/PLAN.md.tmp" "<SESSION_DIR>/PLAN.md"
 ```
 
 ### Plan approval gate
 
-Show the plan to the operator. Ask explicitly: **"Approve this plan?"** Wait for an unambiguous natural-language answer (`"approved"` / `"go ahead"` / `"proceed"`, or refinement feedback, or `"cancel"`). No OC tool is called to gate this — approval is purely the operator's reply text. The permission mode in effect when Actor's first tool call fires (octmux Shift-TAB: `ask` / `allow` / `deny`) determines the runtime posture for Phase 2.
+Show the plan to the operator (a one-line pointer to `${SESSION_DIR}/PLAN.md` is enough). Then gate with the OpenCode `question` tool, exactly three options: **Approve / Revise / Abandon**.
 
-- **Approved:** **Phase 2 begins by dispatching the Actor subagent** (template at top of Phase 2). Do NOT make code edits with `Edit/Write/Bash` yourself — that's Actor's job. Actor's tool calls will surface to octmux's permission-asked handler: `ask` (yellow) — modal per call; `allow` (green) — auto-allow; `deny` (red) — auto-reject. The operator can change mode mid-pipeline with Shift-TAB at any time.
-- **Rejected with feedback:** dispatch Planner again with the feedback. Do not proceed to Phase 2.
-- **Rejected outright:** run the cleanup block (see § Cleanup) with `outcome=abandoned`, then stop the pipeline. RESEARCH.md and PLAN.md are left in place for forensics.
+```
+question tool invocation:
+  questions:
+    - question: "Approve this plan? (PLAN.md: <SESSION_DIR>/PLAN.md)"
+      header: "Plan approval"
+      multiple: false
+      options:
+        - label: "Approve"
+          description: "Start Phase 2: dispatch Actor to execute PLAN.md"
+        - label: "Revise"
+          description: "Send feedback; Brain re-dispatches Planner"
+        - label: "Abandon"
+          description: "Stop the pipeline; cleanup with outcome=abandoned"
+```
+
+If the `question` tool errors or is unavailable, ask "Approve this plan? (approve / revise / abandon)" in prose and wait for an unambiguous reply.
+
+The permission mode in effect when Actor's first tool call fires (octmux Shift-TAB: `ask` / `allow` / `deny`) determines the runtime posture for Phase 2.
+
+- **Approve:** **Phase 2 begins by dispatching the Actor subagent** (template at top of Phase 2). Do NOT make code edits with `Edit/Write/Bash` yourself — that's Actor's job. Actor's tool calls will surface to octmux's permission-asked handler: `ask` (yellow) — modal per call; `allow` (green) — auto-allow; `deny` (red) — auto-reject. The operator can change mode mid-pipeline with Shift-TAB at any time.
+- **Revise:** ask the operator in prose for the feedback (free text follow-up), then dispatch Planner again with that feedback. Do not proceed to Phase 2.
+- **Abandon:** run the cleanup block (see § Cleanup) with `outcome=abandoned`, then stop the pipeline. RESEARCH.md and PLAN.md are left in place for forensics.
 
 ---
 
@@ -453,13 +425,18 @@ Show the plan to the operator. Ask explicitly: **"Approve this plan?"** Wait for
 
 After operator approval, Actor's tool calls (`filesystem` edit/write, `bash`) surface to octmux's permission-asked handler. Behaviour depends on the operator's current mode: `ask` → modal per call; `allow` → auto-allow; `deny` → auto-reject. Mode can be switched at any time with Shift-TAB.
 
-**Tier-aware dispatch:** For each step or step-group, check the PLAN.md entry for a `[tier — heavy]` annotation (em-dash separator, U+2014). If present, dispatch with `agent: actor-heavy` (for heavyweight refactoring, large-scale refactors, or architecturally complex changes); otherwise use `agent: actor` (default). The prompt and instructions are identical; only the subagent type differs. Note: the legacy colon form `[tier: heavy]` is a YAML poison and no longer used — see `docs/design.md` § "Known platform issues" if you ever see it in an old plan.
+**Tier-aware dispatch (profile-aware):**
+- `profile=default`: for each step or step-group, check the PLAN.md entry for a `[tier — heavy]` annotation (em-dash separator, U+2014). If present, dispatch with `agent: actor-heavy` (for heavyweight refactoring, large-scale refactors, or architecturally complex changes); otherwise use `agent: actor` (default). The prompt and instructions are identical; only the subagent type differs.
+- `profile=anthropic`: **ignore `[tier — heavy]` annotations.** Every step dispatches with `agent: actor` and `model: <tier_actor>`. `actor-heavy` is never dispatched under this profile.
+
+Note: the legacy colon form `[tier: heavy]` is a YAML poison and no longer used — see `docs/design.md` § "Known platform issues" if you ever see it in an old plan.
 
 **Each step (or tight group of steps) of Phase 2 begins with this exact `subagent` tool call.** Do NOT use `Edit/Write/Bash` on project code yourself — Actor owns the code changes. Do NOT skip ahead to Phase 3 by inspecting the diff yourself — Reviewer owns the audit.
 
 ```
-subagent tool invocation (default tier):
-  agent: actor
+subagent tool invocation:
+  agent: actor              # actor-heavy only for [tier — heavy] steps under profile=default; never under profile=anthropic
+  model: <tier_actor — ONLY under profile=anthropic; under profile=default OMIT this line>
   description: <one-liner describing the step or step-group>
   prompt: |
     Session directory (absolute path): <SESSION_DIR>
@@ -476,7 +453,7 @@ subagent tool invocation (default tier):
     Reviewer will audit verbatim.
 ```
 
-> **NOTE:** For `[tier — heavy]` steps, use `agent: actor-heavy` instead of `actor`. The prompt body is identical; only the subagent type changes.
+> **NOTE:** Under `profile=default`, `[tier — heavy]` steps use `agent: actor-heavy` instead of `actor` (no `model:` line). Under `profile=anthropic` this note does not apply: always `agent: actor` with `model: <tier_actor>`. The prompt body is identical; only the subagent type changes.
 
 For each step (or tight group of steps) in `PLAN.md`:
 
@@ -498,6 +475,7 @@ Actor returns a diff summary in its final message. Show that to the operator at 
 ```
 subagent tool invocation:
   agent: reviewer
+  model: <tier_reviewer — ONLY under profile=anthropic; under profile=default OMIT this line>
   description: <one-liner describing the review>
   prompt: |
     Session directory (absolute path): <SESSION_DIR>
@@ -538,7 +516,7 @@ Prompt includes:
   truth (Reviewer's own system prompt covers this; reinforce in the
   invocation prompt for safety).
 
-After Reviewer returns its review text, persist via `Bash` using the same atomic-rename idiom into `${OPENCODE_ORCHESTRA_SESSION_DIR}/review-comments.md`.
+After Reviewer returns its review text, persist via `Bash` using the same atomic-rename idiom into `<SESSION_DIR>/review-comments.md`.
 
 Verdict semantics (Reviewer states verdict in its return text):
 
@@ -554,10 +532,7 @@ This block runs on every exit path: PASS, FIX-loop final, BLOCK, Phase 0
 abandonment, Phase 1 outright rejection. Use the matching outcome value
 (`pass | fix-loop | block | abandoned`).
 
-Use the literal session dir path captured from the setup echo (`session_dir=...`)
-— substitute `<SESSION_DIR>` with that value. Do not rely on
-`${OPENCODE_ORCHESTRA_SESSION_DIR}`; it is an env var exported in the setup Bash
-call and does not persist into later Bash tool calls.
+Use the literal session dir path captured from the Setup output (`session_dir=...`) — substitute `<SESSION_DIR>` with that value. Setup exports no env var, so nothing carries the path into later Bash calls.
 
 ### Telemetry finalisation
 
@@ -567,6 +542,48 @@ Run the cleanup script — it owns the full sequence in the correct order:
 ```bash
 ~/.config/opencode/scripts/orchestra-cleanup.sh "<SESSION_DIR>" brain "<outcome: pass | fix-loop | block | abandoned>"
 ```
+
+### Worktree session — merge offer, or keep / remove
+
+A session is a worktree session **iff** `<SESSION_DIR>/.worktree-path` exists (written by `orchestra_enter_worktree` in Setup step c). If not, skip this subsection. Otherwise read the three sidecars in one `Bash` call and state them to the operator (do not guess):
+
+```bash
+for f in .worktree-path .worktree-branch .main-checkout; do printf '%s=' "$f"; head -n 1 "<SESSION_DIR>/$f" 2>/dev/null; echo; done
+```
+
+- `worktree_path` = `.worktree-path`; `branch` = `.worktree-branch`; `main` = `.main-checkout`.
+
+The cleanup script above does not touch these sidecars. It has already removed `.brain-inflight`, so the session is no longer active.
+
+**Outcome `pass`, `fix-loop` or `block` — merge offer:**
+
+Pre-check before offering the merge. Check the main checkout for uncommitted changes, using the same pathspec the merge script uses:
+
+```bash
+git -C "<main>" status --porcelain -- . ':(exclude).opencode/worktrees'
+```
+
+- Output non-empty: tell the operator the main checkout has uncommitted changes, list them verbatim, and say the merge would be refused. Do NOT offer the merge. Ask (`question` tool) "Main checkout has uncommitted changes. What now?" with options "Keep the worktree for now" / "I've cleaned main — retry check". "Keep the worktree for now" → go to step 3, then step 5. "I've cleaned main — retry check" → run the status check again: clean → continue with step 1; still dirty → list the changes again and repeat this question.
+- Output empty: continue with step 1.
+
+1. Ask the operator (`question` tool): "Commit this session's changes on branch `<branch>` and merge into the main checkout `<main>`?" Options: "Yes, commit and merge" / "No, keep the worktree".
+2. Yes → run exactly `bash "$HOME/.config/opencode/scripts/orchestra-worktree-merge.sh" "<SESSION_DIR>"` and report its full output. Its first line is `MERGED:` (exit 0), `REFUSED_DIRTY:` (exit 2), `CONFLICT_ABORTED:` (exit 3) or `MERGE_FAILED:` (exit 4).
+3. In every worktree case, yes or no, call `orchestra_exit_worktree` with `action: "keep"`. It moves the session back to the main checkout and keeps the worktree on disk. If it reports the session is already in the main checkout, say so and continue.
+4. Only if step 2 printed `MERGED:` — run these from the main checkout as **separate** single `Bash` calls, never with `--force` or `-D`:
+   - `git -C "<main>" worktree remove "<worktree_path>"`
+   - `git -C "<main>" branch -d "<branch>"`
+
+   Report each result verbatim. If git refuses, keep what remains and say so.
+5. Otherwise (operator said no, or `REFUSED_DIRTY:`, `CONFLICT_ABORTED:`, `MERGE_FAILED:`) keep the worktree and branch. Print `worktree_path`, `branch`, and what to run later: the merge command in step 2, then the two commands in step 4.
+
+**Outcome `abandoned` (Phase 0 or Phase 1 exit) — no merge; keep or remove:**
+
+1. Ask the operator (`question` tool): "Keep or remove the worktree `<worktree_path>` (branch `<branch>`)? Remove deletes the worktree folder; git refuses if it has uncommitted changes." Options: "Keep" / "Remove".
+2. Call `orchestra_exit_worktree` with `action: "keep"` (same as merge step 3).
+3. **Keep** → print `worktree_path` and `branch`, and stop.
+4. **Remove** → the two commands of merge step 4, with the same reporting. If `worktree remove` refuses, report its message verbatim and keep the branch too. If `branch -d` refuses (not fully merged), report its message verbatim; the branch and its commits are kept.
+
+If the `question` tool errors or is unavailable, ask the same question in prose and wait for an unambiguous reply.
 
 ### Clear the pipeline badge
 

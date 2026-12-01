@@ -3,6 +3,14 @@
 # Design reference: docs/design.md (in this repo)
 
 # -----------------------------------------------------------------------------
+# Tier profile (config/orchestra-tiers.yaml `profiles:`)
+# -----------------------------------------------------------------------------
+# Values: default | anthropic. The repo copy ships `default`. deploy.sh --tiers
+# rewrites this key in the DEPLOYED copy only (~/.config/opencode/orchestra/).
+# Plain ./deploy.sh resets the deployed copy to `default` (the rollback path).
+active_profile: default          # which tier → model map the commands dispatch with
+
+# -----------------------------------------------------------------------------
 # Per-invocation session housekeeping
 # -----------------------------------------------------------------------------
 housekeeping:

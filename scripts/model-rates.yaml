@@ -183,6 +183,36 @@ provider_models:
       "5m": 1.25
       # "1h": 2.00
 
+  # Amazon Bedrock EU Anthropic 5.5 tier (profile `anthropic`, config/orchestra-tiers.yaml).
+  # ASSUMPTION: Bedrock EU list pricing is equal to the direct Anthropic list price
+  # above (same rates copied from anthropic/claude-{opus,sonnet,haiku}-5-5). Not yet
+  # verified against the Bedrock pricing page; revisit if the operator's EU invoice
+  # differs. Keys are provider-qualified with the OC provider ID `amazon-bedrock-eu`.
+  "amazon-bedrock-eu/eu.anthropic.claude-opus-5-5":
+    input: 4.00
+    output: 20.00
+    cache_read: 0.20
+    cache_write:
+      "5m": 5.00
+      # "1h": 8.00
+
+  "amazon-bedrock-eu/eu.anthropic.claude-sonnet-5-5":
+    input: 2.00
+    output: 10.00
+    cache_read: 0.10
+    cache_write:
+      "5m": 2.50
+      # "1h": 4.00
+
+  # Same prompt-length tiering caveat as anthropic/claude-haiku-5-5 (uses the higher level).
+  "amazon-bedrock-eu/eu.anthropic.claude-haiku-5-5":
+    input: 0.50
+    output: 2.50
+    cache_read: 0.05
+    cache_write:
+      "5m": 0.625
+      # "1h": 1.00
+
   # SoHoAI models — free-tier (internal deployment)
   "sohoai/deepseek-v4-pro":
     input: 0

@@ -2,9 +2,17 @@
 # deploy.sh — install or update OpenCode Orchestra into ~/.config/opencode/
 #
 # Usage:
-#   ./deploy.sh             — deploy to ~/.config/opencode/ (system-wide, all machines via NFS)
-#   ./deploy.sh --dry-run   — preview what would change without writing anything
-#   ./deploy.sh --diff      — show unified diff of every file that would change
+#   ./deploy.sh                       — deploy to ~/.config/opencode/ (system-wide, all machines via NFS)
+#   ./deploy.sh --tiers anthropic     — deploy with the anthropic tier profile (Bedrock EU Anthropic 5.5)
+#   ./deploy.sh --tiers default       — deploy with the default tier profile (also the rollback path)
+#   ./deploy.sh --dry-run             — preview what would change without writing anything
+#   ./deploy.sh --diff                — show unified diff of every file that would change
+#   ./deploy.sh --no-restart          — deploy files without restarting the OC server
+#   ./deploy.sh --help                — print usage
+#
+# --tiers sets `active_profile` in the DEPLOYED copy of oconona-config.yaml only
+# (~/.config/opencode/orchestra/). The repo copy keeps `active_profile: default`.
+# Default when omitted: default.
 #
 # Idempotent: safe to re-run after any change in the repo.
 
@@ -27,19 +35,47 @@ ok()    { printf "\033[32m  ✓\033[0m %s\n" "$*"; }
 warn()  { printf "\033[33m  !\033[0m %s\n" "$*"; }
 die()   { printf "\033[31m  ✗\033[0m %s\n" "$*"; exit 1; }
 
-for arg in "$@"; do
-    case "$arg" in
+usage() {
+    cat <<'USAGE'
+Usage: ./deploy.sh [--tiers default|anthropic] [--dry-run] [--diff] [--no-restart]
+
+  --tiers <default|anthropic>  tier profile written to the deployed
+                               orchestra/oconona-config.yaml (default: default)
+  --dry-run                    preview changes; write nothing
+  --diff                       show unified diffs; write nothing
+  --no-restart                 deploy files but do not restart the OC server
+  -h, --help                   print this usage and exit
+USAGE
+}
+
+TIERS="default"
+while [ $# -gt 0 ]; do
+    case "$1" in
         --dry-run)    DRY_RUN=true    ;;
         --diff)       SHOW_DIFF=true  ;;
         --no-restart) NO_RESTART=true ;;
-        *) die "Unknown argument: $arg. Usage: ./deploy.sh [--dry-run] [--diff] [--no-restart]" ;;
+        --tiers)
+            [ $# -ge 2 ] || die "--tiers requires a value: default | anthropic"
+            TIERS="$2"
+            shift
+            ;;
+        --tiers=*)    TIERS="${1#--tiers=}" ;;
+        -h|--help)    usage; exit 0 ;;
+        *) die "Unknown argument: $1. Usage: ./deploy.sh [--tiers default|anthropic] [--dry-run] [--diff] [--no-restart]" ;;
     esac
+    shift
 done
+case "$TIERS" in
+    default|anthropic) ;;
+    *) die "--tiers must be 'default' or 'anthropic' (got '$TIERS')" ;;
+esac
 
 # ── 0. Tier-config audit ─────────────────────────────────────────────────────
 # Hard-fail blocks deploy on agent/model-rates/context-windows drift.
 # Soft-warn lines are advisory only; deploy continues.
-echo "Tier audit:"
+# Audits the profile being deployed (--tiers), so a default-only check failure
+# does not block an anthropic deploy and vice versa.
+echo "Tier audit (profile: $TIERS):"
 # Python venv location differs per platform: Linux keeps it under ~/Gin-AI,
 # macOS under ~/.python-3.12. Keep this block identical across all files that use it.
 case "$(uname -s)" in
@@ -48,9 +84,9 @@ case "$(uname -s)" in
 esac
 PYTHON_BIN="$PYVENV/bin/python"
 if $DRY_RUN; then
-    info "would run: $PYTHON_BIN scripts/check-tiers.py --repo-root $REPO"
+    info "would run: $PYTHON_BIN scripts/check-tiers.py --repo-root $REPO --profile $TIERS"
 else
-    "$PYTHON_BIN" "$REPO/scripts/check-tiers.py" --repo-root "$REPO" \
+    "$PYTHON_BIN" "$REPO/scripts/check-tiers.py" --repo-root "$REPO" --profile "$TIERS" \
         || die "Tier audit failed — fix drift before deploying"
 fi
 
@@ -58,6 +94,7 @@ fi
 echo ""
 echo "Agent YAML frontmatter:"
 for f in "$REPO"/agents/*.md; do
+    case "$(basename "$f")" in ._*) continue ;; esac   # macOS AppleDouble artefacts
     "$PYTHON_BIN" -c "
 import yaml, sys
 text = open(sys.argv[1]).read()
@@ -99,8 +136,13 @@ fi
 
 copy_file() {
     local src="$1" dst="$2"
-    if $SHOW_DIFF && [ -f "$dst" ]; then
-        diff -u "$dst" "$src" && true
+    # --diff must never write: a missing target is reported, not created.
+    if $SHOW_DIFF; then
+        if [ -f "$dst" ]; then
+            diff -u "$dst" "$src" && true
+        else
+            info "would create: $dst (new file, no diff)"
+        fi
         return
     fi
     if $DRY_RUN; then
@@ -132,14 +174,15 @@ command -v jq >/dev/null 2>&1 || die "jq is required (sudo apt install jq)"
 [ -d "$OC_HOME" ] || die "~/.config/opencode does not exist — is OpenCode installed?"
 
 # ── 2. Create target directories ─────────────────────────────────────────────
-for dir in agents commands scripts orchestra plugins; do
-    $DRY_RUN || mkdir -p "$OC_HOME/$dir"
+for dir in agents commands scripts scripts/lib orchestra plugins; do
+    $DRY_RUN || $SHOW_DIFF || mkdir -p "$OC_HOME/$dir"
 done
-$DRY_RUN || mkdir -p "$OC_HOME/orchestra/logs"
+$DRY_RUN || $SHOW_DIFF || mkdir -p "$OC_HOME/orchestra/logs"
 
 # ── 3. Subagent definitions ───────────────────────────────────────────────────
 echo "Agents:"
 for f in "$REPO"/agents/*.md; do
+    case "$(basename "$f")" in ._*) continue ;; esac   # macOS AppleDouble artefacts
     copy_file "$f" "$OC_HOME/agents/$(basename "$f")"
 done
 # Structural invariant: variant bodies must not drift from their base.
@@ -158,6 +201,7 @@ fi
 # ── 4. Slash commands ─────────────────────────────────────────────────────────
 echo "Commands:"
 for f in "$REPO"/commands/*.md; do
+    case "$(basename "$f")" in ._*) continue ;; esac   # macOS AppleDouble artefacts
     copy_file "$f" "$OC_HOME/commands/$(basename "$f")"
 done
 
@@ -171,14 +215,19 @@ done
 #   smoke-test.sh             — 4-check end-of-/brain validation (shell-only)
 #   ctx-segment.sh            — status-line context-window bar renderer
 #   orchestra-cleanup.sh      — end-of-session cleanup: .outcome + snapshot + inflight removal + telemetry
+#   session-setup.sh          — /brain and /duo open: session dir, marker, model/tier gates, LIVE/STALE
+#   orchestra-worktree-create.sh / orchestra-worktree-merge.sh — worktree isolation for a second session (create; merge into main)
+#   check-orphans.sh          — report shell processes that outlived their subagent (report only unless --kill)
 echo "Scripts:"
 for s in \
     telemetry-summarize.sh telemetry-report.sh \
     session-report.sh native-session-report.sh smoke-test.sh \
-    ctx-segment.sh orchestra-cleanup.sh; do
+    ctx-segment.sh orchestra-cleanup.sh session-setup.sh \
+    orchestra-worktree-create.sh orchestra-worktree-merge.sh \
+    check-orphans.sh; do
     if [ -f "$REPO/scripts/$s" ]; then
         copy_file "$REPO/scripts/$s" "$OC_HOME/scripts/$s"
-        $DRY_RUN || chmod +x "$OC_HOME/scripts/$s"
+        $DRY_RUN || $SHOW_DIFF || chmod +x "$OC_HOME/scripts/$s"
     fi
 done
 # Python implementations — no chmod (always called through the .sh wrapper or
@@ -187,6 +236,17 @@ for p in telemetry-summarize.py session-report.py native-session-report.py oc-db
     if [ -f "$REPO/scripts/$p" ]; then
         copy_file "$REPO/scripts/$p" "$OC_HOME/scripts/$p"
     fi
+done
+
+# Sourced shell library: scripts/lib/*.sh (liveness.sh, sourced by session-setup.sh). Keeps the
+# lib/ subdir, so the deployed path is $OC_HOME/scripts/lib/<name>. Written +x like the other .sh files.
+for l in "$REPO"/scripts/lib/*.sh; do
+    [ -f "$l" ] || continue
+    case "$(basename "$l")" in ._*) continue ;; esac   # macOS AppleDouble artefacts
+    lname="$(basename "$l")"
+    $DRY_RUN || $SHOW_DIFF || mkdir -p "$OC_HOME/scripts/lib"
+    copy_file "$l" "$OC_HOME/scripts/lib/$lname"
+    $DRY_RUN || $SHOW_DIFF || chmod +x "$OC_HOME/scripts/lib/$lname"
 done
 
 # Data files (YAML, JSON, etc.) — deployed to scripts/ alongside the tools that use them.
@@ -202,6 +262,7 @@ done
 echo "Plugins:"
 for f in "$REPO"/plugins/*.js; do
     [ -f "$f" ] || continue
+    case "$(basename "$f")" in ._*) continue ;; esac   # macOS AppleDouble artefacts
     copy_file "$f" "$OC_HOME/plugins/$(basename "$f")"
 done
 
@@ -267,8 +328,35 @@ fi
 
 # ── 6. Orchestra config ───────────────────────────────────────────────────────
 echo "Config:"
-copy_file "$REPO/config/oconona-config.yaml" "$OC_HOME/orchestra/oconona-config.yaml"
+# The deployed oconona-config.yaml gets active_profile = $TIERS. The repo copy is
+# never rewritten. The rewrite is rendered to a temp file (awk, then mv into place)
+# and then goes through copy_file, so --dry-run/--diff/unchanged handling applies.
+# BSD/GNU-portable: no `sed -i`.
+_OC_CFG_DST="$OC_HOME/orchestra/oconona-config.yaml"
+_OC_CFG_CUR="$(awk '/^active_profile:/ { sub(/^active_profile:[ \t]*/, ""); sub(/[ \t]*#.*$/, ""); print; exit }' "$_OC_CFG_DST" 2>/dev/null || true)"
+_OC_CFG_RENDERED="$(mktemp "${TMPDIR:-/tmp}/oconona-config.XXXXXX")"
+awk -v p="$TIERS" '
+    /^active_profile:/ { sub(/^active_profile:[ \t]*[^ \t#]+/, "active_profile: " p); found = 1 }
+    { print }
+    END { if (!found) exit 3 }
+' "$REPO/config/oconona-config.yaml" > "$_OC_CFG_RENDERED.tmp" \
+    && mv -f "$_OC_CFG_RENDERED.tmp" "$_OC_CFG_RENDERED" \
+    || die "config/oconona-config.yaml has no active_profile key — cannot set --tiers"
+if $DRY_RUN || $SHOW_DIFF; then
+    info "would set active_profile: ${_OC_CFG_CUR:-<unset>} -> $TIERS in $_OC_CFG_DST"
+fi
+copy_file "$_OC_CFG_RENDERED" "$_OC_CFG_DST"
+if ! $DRY_RUN && ! $SHOW_DIFF; then
+    _OC_CFG_NEW="$(awk '/^active_profile:/ { sub(/^active_profile:[ \t]*/, ""); sub(/[ \t]*#.*$/, ""); print; exit }' "$_OC_CFG_DST")"
+    [ "$_OC_CFG_NEW" = "$TIERS" ] \
+        || die "post-deploy check failed: active_profile is '$_OC_CFG_NEW', expected '$TIERS' in $_OC_CFG_DST"
+    ok "active_profile: $TIERS (deployed copy)"
+fi
+rm -f "$_OC_CFG_RENDERED" "$_OC_CFG_RENDERED.tmp"
 copy_file "$REPO/config/context-windows.yaml" "$OC_HOME/orchestra/context-windows.yaml"
+# Tier → model map (profiles:). Commands read the active profile's tiers from this
+# deployed copy at Setup and pass them as the runtime `model:` override (duo/brain).
+copy_file "$REPO/config/orchestra-tiers.yaml" "$OC_HOME/orchestra/orchestra-tiers.yaml"
 
 # ── 6b. Anthropic reasoning display (warn-only, version-agnostic) ────────────
 # Anthropic's API defaults thinking.display to "omitted", which leaves octmux's
@@ -631,6 +719,7 @@ else
         echo "Agent verification:"
         _EXPECTED_NAMES=""
         for _f in "$REPO"/agents/*.md; do
+            case "$(basename "$_f")" in ._*) continue ;; esac
             _EXPECTED_NAMES="$_EXPECTED_NAMES $(basename "$_f" .md)"
         done
         _EXPECTED_NAMES="${_EXPECTED_NAMES# }"

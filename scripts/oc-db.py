@@ -18,7 +18,9 @@ Import pattern (for callers):
 """
 
 import json
+import os
 import sqlite3
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -30,12 +32,21 @@ except ImportError:
     yaml = None
 
 
-_DB_PATH = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+# OC_DB_PATH overrides the DB location (tests point it at a fixture copy). Read-only either way.
+_DB_PATH = (
+    Path(os.environ["OC_DB_PATH"]) if os.environ.get("OC_DB_PATH")
+    else Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+)
 _REQUIRED_COLUMNS = {
     "id", "parent_id", "cost", "tokens_input", "tokens_output", "tokens_reasoning",
     "tokens_cache_read", "tokens_cache_write", "model", "agent",
     "time_created", "time_updated", "time_archived", "directory",
 }
+# Session-state columns (OC 2.4.3+ session_v2). Deliberately NOT in _REQUIRED_COLUMNS:
+# older schemas lack them, and session_state() reports UNKNOWN instead of failing the check.
+_STATE_COLUMNS = {"time_busy", "time_idle", "idle_outcome"}
+# Staleness window for an idle session's time_updated. Shared by is_session_over() and session_state().
+SESSION_STALE_WINDOW_MS = 1_800_000
 _schema_checked = False
 _model_rates = None  # Cached rates dict
 
@@ -402,7 +413,7 @@ def is_session_over(session_id: str) -> bool:
         return True
 
     now_ms = int(time.time() * 1000)
-    return row["time_updated"] < now_ms - 1_800_000
+    return row["time_updated"] < now_ms - SESSION_STALE_WINDOW_MS
 
 
 def _zero_tier() -> dict:
@@ -567,3 +578,104 @@ def get_session_telemetry(session_id: str) -> dict:
         }
     except Exception as e:
         raise RuntimeError(f"oc_db.get_session_telemetry failed: {e}") from e
+
+
+def session_state(session_id: str, now_ms: Optional[int] = None) -> dict:
+    """
+    Classify an OC session from its session_v2 row. Read-only.
+
+    Semantics (verified against live rows 2026-11-30; time_* are epoch ms):
+      - MISSING:  no row with this id.
+      - ARCHIVED: time_archived IS NOT NULL.
+      - RUNNING:  time_busy IS NOT NULL and (time_idle IS NULL or time_idle < time_busy),
+                  i.e. the latest run started and has not gone idle yet.
+      - IDLE:     everything else; idle_outcome is succeeded | failed | interrupted,
+                  or "none" if the session never ran.
+      - UNKNOWN:  the DB predates the state columns (_STATE_COLUMNS). Only archived and
+                  recency are known; callers fall back to the time_updated heuristic.
+
+    `recent` is True when time_updated is within SESSION_STALE_WINDOW_MS, the same window
+    is_session_over() uses (its inverse). It is False for MISSING.
+
+    Returns {"state", "idle_outcome", "recent"}. Raises RuntimeError if the DB cannot be read.
+    """
+    conn = open_db()
+    try:
+        table = session_table()
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        has_state = _STATE_COLUMNS <= columns
+        select = "id, time_updated, time_archived"
+        if has_state:
+            select += ", time_busy, time_idle, idle_outcome"
+        row = conn.execute(
+            f"SELECT {select} FROM {table} WHERE id = ?", (session_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if row is None:
+        return {"state": "MISSING", "idle_outcome": "none", "recent": False}
+
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    time_updated = row["time_updated"] or 0
+    recent = time_updated >= now_ms - SESSION_STALE_WINDOW_MS
+
+    if row["time_archived"] is not None:
+        return {"state": "ARCHIVED", "idle_outcome": "none", "recent": recent}
+
+    if not has_state:
+        return {"state": "UNKNOWN", "idle_outcome": "none", "recent": recent}
+
+    busy, idle = row["time_busy"], row["time_idle"]
+    if busy is not None and (idle is None or idle < busy):
+        return {"state": "RUNNING", "idle_outcome": "none", "recent": recent}
+
+    return {"state": "IDLE", "idle_outcome": row["idle_outcome"] or "none", "recent": recent}
+
+
+def model_key(session_id: str) -> str:
+    """
+    Return "providerID/modelID" for a session row (see _parse_model_full), or "" if the
+    session is missing or its model column is unparseable.
+    """
+    row = get_session(session_id)
+    if row is None:
+        return ""
+    return _parse_model_full(row.get("model"))
+
+
+def _main(argv: list) -> int:
+    """
+    CLI (used by scripts/session-setup.sh and scripts/lib/liveness.sh):
+
+      oc-db.py session-state <sessionID>
+          Prints one line: "<STATE> <idle_outcome|none> <recent|stale>", STATE one of
+          RUNNING | IDLE | ARCHIVED | MISSING | UNKNOWN. Exit 0. On DB error: message on
+          stderr, nothing on stdout, exit 2.
+      oc-db.py model-key <sessionID>
+          Prints "providerID/modelID" (empty line if unknown). Exit 0; DB error exit 2.
+    """
+    if len(argv) == 2 and argv[0] == "session-state":
+        try:
+            info = session_state(argv[1])
+        except Exception as e:
+            print(f"oc-db: {e}", file=sys.stderr)
+            return 2
+        print(f"{info['state']} {info['idle_outcome']} {'recent' if info['recent'] else 'stale'}")
+        return 0
+
+    if len(argv) == 2 and argv[0] == "model-key":
+        try:
+            print(model_key(argv[1]))
+        except Exception as e:
+            print(f"oc-db: {e}", file=sys.stderr)
+            return 2
+        return 0
+
+    print("usage: oc-db.py session-state <sessionID> | model-key <sessionID>", file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))
